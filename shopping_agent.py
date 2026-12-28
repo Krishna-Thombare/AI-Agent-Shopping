@@ -48,3 +48,73 @@ REPLY: short, plain text, no tables. List at most 5 products as
 1. Name - $price, rating 4.5 (4 reviews), organic
 and say in one line why you recommend your top pick."""
 
+@dataclass
+class Session:
+    """What the agent remembers for one customer."""
+    cart: dict = field(default_factory=dict)        # product_id -> quantity
+    last_seen: dict = field(default_factory=dict)   # product_id -> name
+    awaiting_confirmation: bool = False
+    steps: list = field(default_factory=list)       # shown in the UI
+
+    def cart_lines(self):
+        return [{**p, "quantity": self.cart[p["id"]]} for p in db.get_products(list(self.cart))]
+
+    def cart_total(self):
+        return round(sum(l["price"] * l["quantity"] for l in self.cart_lines()), 2)
+
+    def cart_summary(self):
+        lines = [f"- {l['quantity']} x {l['name']}: ${l['price'] * l['quantity']:.2f}" for l in self.cart_lines()]
+        return "Your cart:\n" + "\n".join(lines) + f"\n\nTotal: ${self.cart_total():.2f}"
+
+class CartItem(BaseModel):
+    product_id: int
+    quantity: int = 1
+
+
+def build_tools(session: Session):
+    @tool
+    def search_products(keywords: str = "", categories: Optional[list[str]] = None,
+                        max_price: Optional[float] = None, min_rating: Optional[float] = None,
+                        organic: Optional[bool] = None,
+                        sort_by: Literal["rating", "price_low", "price_high"] = "rating") -> str:
+        """Search the store. keywords: only product words such as "honey" or "olive oil", or empty.
+        max_price is per item. Results include price, rating and review count."""
+        result = db.search_products(keywords, categories, max_price, min_rating, organic, sort_by,
+                                    limit=10 if categories and not keywords else 6)
+        session.last_seen.update({p["id"]: p["name"] for p in result["products"]})
+        session.steps.append(f"Searched '{keywords or ', '.join(categories or ['all'])}': "
+                             f"{result['total_found']} found")
+        return json.dumps(result, separators=(",", ":"))
+
+    @tool
+    def get_product_details(product_ids: list[int]) -> str:
+        """Description and customer reviews for up to 4 products. Use to compare or explain."""
+        products = db.get_products(product_ids[:4])
+        for p in products:
+            p["sample_reviews"] = db.get_reviews(p["id"])
+        session.steps.append("Read reviews: " + ", ".join(p["name"] for p in products))
+        return json.dumps(products, separators=(",", ":")) if products else "No such product IDs."
+
+    @tool
+    def set_cart(items: list[CartItem], budget: Optional[float] = None) -> str:
+        """Replace the cart with these items (empty list clears it). Returns exact total from the store."""
+        cart = {}
+        for item in items:
+            if not 1 <= item.quantity <= MAX_QUANTITY:
+                return f"Quantity must be 1 to {MAX_QUANTITY}."
+            cart[item.product_id] = cart.get(item.product_id, 0) + item.quantity
+        unknown = set(cart) - {p["id"] for p in db.get_products(list(cart))}
+        if unknown:
+            return f"Unknown product IDs {sorted(unknown)}. Search first."
+        session.cart = cart
+        session.awaiting_confirmation = bool(cart)
+        total = session.cart_total()
+        session.steps.append(f"Updated cart: ${total:.2f}")
+        over = budget is not None and total > budget
+        if over:
+            session.awaiting_confirmation = False
+        return json.dumps({"total": total, "budget": budget, "over_budget": over,
+                           "items": [[l["name"], l["quantity"], l["price"]] for l in session.cart_lines()]})
+
+    return [search_products, get_product_details, set_cart]
+
