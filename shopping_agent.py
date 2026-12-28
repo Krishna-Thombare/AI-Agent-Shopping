@@ -134,3 +134,8 @@ def confirm_order(session: Session) -> str:
     refs = ", ".join(f"#{i}" for i in ids)
     return f"Order placed (reference {refs}).\n\n{summary}\n\nExpected delivery: 3-5 business days."
 
+# Configure the Groq LLM with low reasoning effort, limited response length,
+# a 30-second timeout, and no automatic retries.
+def _make_llm():
+    return ChatGroq(model=CHAT_MODEL, temperature=0, reasoning_effort="low",
+                    max_tokens=1200, max_retries=0, timeout=30)
