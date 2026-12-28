@@ -118,3 +118,19 @@ def build_tools(session: Session):
 
     return [search_products, get_product_details, set_cart]
 
+CONFIRM = re.compile(
+    r"^\s*(yes|yes please|confirm|confirm (the |my )?order|place (the |my )?order|go ahead|order it)\s*[.!]*\s*$",
+    re.IGNORECASE,
+)
+
+def confirm_order(session: Session) -> str:
+    """Plain code, no model call: the only way an order is ever placed."""
+    if not session.cart:
+        return "Your cart is empty."
+    summary = session.cart_summary().replace("Your cart:", "Items:")
+    ids = db.place_order(list(session.cart.items()))
+    session.cart = {}
+    session.awaiting_confirmation = False
+    refs = ", ".join(f"#{i}" for i in ids)
+    return f"Order placed (reference {refs}).\n\n{summary}\n\nExpected delivery: 3-5 business days."
+
