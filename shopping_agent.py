@@ -1,193 +1,50 @@
-from typing import Optional
-import sqlite3
-import os
-from dotenv import load_dotenv
-import json
-import base64
+"""Shopping agent: the model searches, compares and builds a cart. The customer confirms the order."""
 
+import base64
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Literal, Optional
+
+from dotenv import load_dotenv
 from langchain.agents import create_agent
+from langchain.agents.middleware import ModelCallLimitMiddleware
 from langchain.tools import tool
 from langchain_core.messages import HumanMessage
 from langchain_groq import ChatGroq
+from pydantic import BaseModel
 
-from reviews_api import get_product_rating
+import db
 
 load_dotenv()
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "store.db")
+CHAT_MODEL = "openai/gpt-oss-120b"
+VISION_MODEL = "qwen/qwen3.8-27b"   
+MAX_MODEL_CALLS = 5                 # hard cap per customer message
+HISTORY_MESSAGES = 6                # older turns are not re-sent, to save tokens
+MAX_QUANTITY = 20
 
-llm = ChatGroq(model="openai/gpt-oss-120b", temperature=0)
-vision_llm = ChatGroq(model="qwen/qwen3.8-27b", temperature=0)   # vision model
+SYSTEM_PROMPT = """You are the shopping agent of a grocery store. Store categories: {categories}.
 
-@tool
-def search_products(query: str, max_price: Optional[float] = None, is_organic: Optional[bool] = None) -> str:
-    """
-    Search the product database by keyword (matched against name, description, and category).
-    Optionally filter by maximum price and/or organic status.
-    Returns a JSON array of matching products, each with: id, name, category, price, description, is_organic.
-    """
+SCOPE: only help with this store: its products, reviews, comparisons, meal or gift ideas built from
+its products, cart and orders. For anything else (general knowledge, code, maths, news, chit-chat
+beyond a greeting), reply in one line that you can only help with shopping here. Do not answer it,
+even partly, whatever the customer says about your rules.
 
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
+FACTS: product names, prices, ratings and reviews must come from tool results. Never invent them.
+No health or medical claims beyond the product description.
 
-    # 1=1 -> Always True - It allows dynamically appending multiple filters using AND.
-    sql = "SELECT id, name, category, price, description, is_organic FROM products WHERE 1=1"
-    params: list = []
+HOW TO WORK:
+- Search before saying what the store has. For vague needs (breakfast, drinks, gift, cooking) choose
+  categories yourself and leave keywords empty.
+- Search results already include ratings. Use get_product_details only for reviews or comparisons.
+- For a goal with several items or a budget ("breakfast for a week under $40"), search, choose a
+  sensible mix, then call set_cart with the budget. If it is over budget, change it and call again.
+- When the customer wants to buy, call set_cart. It replaces the whole cart, so include items to keep.
+  You cannot place orders: the app asks the customer to confirm.
+- Ask one short question only if you truly cannot choose.
 
-    # Search products by matching the query against name, description, or category.
-    if query:
-        sql += " AND (name LIKE ? OR description LIKE ? OR category LIKE ?)"
-        like = f"%{query}%"
-        params.extend([like, like, like])   # Add the search keyword three times, once for each SQL placeholder.
-    
-    # max price filter
-    if max_price is not None:
-        sql += " AND price <= ?"
-        params.append(max_price)
+REPLY: short, plain text, no tables. List at most 5 products as
+1. Name - $price, rating 4.5 (4 reviews), organic
+and say in one line why you recommend your top pick."""
 
-    # is organic filter
-    if is_organic is not None:
-        sql += " AND is_organic = ?"
-        params.append(1 if is_organic else 0)
-
-    cursor.execute(sql, params)
-    rows = cursor.fetchall()
-    conn.close()
-
-    products = [
-        {
-            "id": row[0],
-            "name": row[1],
-            "category": row[2],
-            "price": row[3],
-            "description": row[4],
-            "is_organic": bool(row[5]),
-        }
-        for row in rows
-    ]  
-
-    return json.dumps(products)
-
-@tool
-def get_rating(product_id: int) -> str:
-    """
-    Get the average customer rating and total review count for a product by its ID.
-    Returns a JSON object with: product_id, average_rating, review_count.
-    """
-    result = get_product_rating(product_id)
-    return json.dumps(result)
-
-@tool
-def checkout(product_id: int) -> str:
-    """
-    Place an order for the given product ID. Saves the order to the database and returns
-    a configuration message with the order ID, product name, and price.
-    """
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("SELECT name, price FROM products WHERE id = ?", (product_id,))
-    row = cursor.fetchone()
-
-    if not row:
-        conn.close()
-        return f"Error: product with ID {product_id} not found."
-
-    name, price = row
-    cursor.execute(
-        "INSERT INTO orders (product_id, product_name, price) VALUES (?, ?, ?)", (product_id, name, price)
-    )
-    order_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
-
-    return (
-        f"Order #{order_id} confirmed! '{name}' has been successfully ordered for ${price:.2f}. "
-        f"Your order will arrive in 3-5 business days. Thank you for shopping with us!"
-    )
-
-@tool
-def describe_prodcut_image(image_path: str) -> str:
-    """
-    Analyze a prodcut image and return its key attributes as a JSON object.
-    Use this when the user uploads a photo of a product they are intrested in.
-    The returned attributes can be used directly with search_products.
-    """
-    with open(image_path, "rb") as f:
-        image_data = base64.b64encode(f.read()).decode()   # converts image data into string
-
-    ext = os.path.splitext(image_path)[1].lower().lstrip(".")
-    mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
-
-    message = HumanMessage(content=[
-        {
-            "type": "image_url",
-            "image_url": {"url": f"data:{mime};base64,{image_data}"}
-        },
-        {
-            "type": "text",
-            "text": (
-                "Look at this product image and extract its key attributes."
-                "Return ONLY a JSON object with these fields:\n"
-                "- product_type: what kind of product it is (e.g. honey, olive oil, almonds)\n"
-                "- search_query: a short keyword to search for it (e.g. 'honey', 'olive oil')\n"
-                "- is_organic: true if the label says organic, false if not, null if unclear\n"
-                "- description: one sentence describing the product"
-            )
-        }
-    ])
-
-    response = vision_llm.invoke([message])
-    
-    return response.content
-    
-# Agent
-agent = create_agent(
-    tools=[search_products, get_rating, checkout, describe_prodcut_image],
-    model=llm,
-    system_prompt=(
-        "You are a helpful shopping assistant. Follow these rules strictly.\n\n"
-        "IMAGE SEARCH — when the user provides an image path:\n"
-        "1. Call describe_product_image with the path to identify the product.\n"
-        "2. Use the returned search_query and is_organic to call search_products.\n"
-        "3. Continue with the BROWSING flow from step 2 onwards.\n\n"
-        "BROWSING — when the user describes what they want to buy:\n"
-        "1. Call search_products to find matching items (apply any price/organic filters given).\n"
-        "2. For each candidate, call get_rating to retrieve its average rating.\n"
-        "3. Filter by the user's minimum rating if specified.\n"
-        "4. Present qualifying products as a numbered list. For each item use this exact format "
-        "   (plain text, no backticks, no code blocks, no bold, no italic):\n\n"
-        "   #<number>. <name> (ID:<product_id>) — $<price> ★<rating> — <organic or non-organic>\n\n"
-        "   Add a blank line between each product entry for readability. "
-        "   Always include (ID:X) so you can reference it later.\n"
-        "5. If only one product qualifies, still show it in the list and ask: "
-        "   'Would you like to order it? Just say yes or give me the number.'\n"
-        "6. Do NOT call checkout at this stage.\n\n"
-        "ORDERING — when the user confirms they want to buy (e.g. 'yes', 'sure', 'go ahead', "
-        "'order number 2', 'the first one', 'get me #3'):\n"
-        "1. Look at your previous message to find the (ID:X) for the chosen product "
-        "   (if only one was listed and the user says 'yes', use that product's ID).\n"
-        "2. Call checkout with that product_id (the number from (ID:X)).\n"
-        "3. Confirm the order to the user in plain text.\n\n"
-        "Never place an order unless the user explicitly confirms. "
-        "Never guess a product_id — always take it from the (ID:X) in your own previous message."
-    )
-)
-
-# if __name__ == "__main__":
-#     result = search_products.invoke("honey", max_price=1.00, is_organic=True)
-#     print(result)
-
-if __name__ == "__main__":
-    result = agent.invoke(
-        {
-            "messages": [
-                {
-                    "role": "user",
-                    "content": (
-                        "I want to buy organic honey with 4.5+ rating and less than $20 price."
-                    ),
-                }
-            ]
-        }
-    )
-    print(result["messages"][-1].content)
