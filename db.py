@@ -36,3 +36,55 @@ def _terms(keywords):
     # crude singular form, so "almonds" also finds "almond"
     return [w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in words]
 
+def search_products(keywords="", category_list=None, max_price=None, min_rating=None,
+                    organic=None, sort_by="rating", limit=6):
+    """Word-by-word search. Price, rating and organic filters are never silently dropped."""
+    text = keywords.lower()
+    if organic is None and "organic" in text:
+        organic = not re.search(r"\bnon[- ]?organic\b", text)
+    terms = _terms(re.sub(r"\b(non[- ]?)?organic\b", " ", text))
+    wanted = {c.lower() for c in category_list or []}
+
+    matches = []
+    for p in _all_products():
+        if wanted and p["category"] not in wanted:
+            continue
+        haystack = _normalise(f"{p['name']} {p['category']} {p['description']}")
+        name = _normalise(p["name"])
+        hit = [t for t in terms if f" {t}" in haystack]   # match from the start of a word
+        if terms and not hit:
+            continue
+        score = len(hit) * 10 + sum(f" {t}" in name for t in terms)
+        matches.append((score, len(hit) == len(terms), p))
+
+    note = ""
+    if any(full for _, full, _ in matches):
+        matches = [m for m in matches if m[1]]
+    elif matches:
+        note = "No product matches every keyword. These are partial matches, so say that."
+
+    def passes(p):
+        return ((max_price is None or p["price"] <= max_price)
+                and (min_rating is None or p["rating"] >= min_rating)
+                and (organic is None or p["is_organic"] == organic))
+
+    order = {
+        "rating": lambda m: (-m[0], -m[2]["rating"], m[2]["price"]),
+        "price_low": lambda m: (-m[0], m[2]["price"]),
+        "price_high": lambda m: (-m[0], -m[2]["price"]),
+    }.get(sort_by) or (lambda m: (-m[0], -m[2]["rating"]))
+    matches.sort(key=order)
+
+    results = [p for _, _, p in matches if passes(p)]
+    if not results and matches:
+        note = "Nothing passes the filters. These are the closest items WITHOUT the filters; say which filter failed."
+        results = [p for _, _, p in matches][:3]
+    elif not matches:
+        note = "The store has nothing like this."
+
+    return {"total_found": len(results), "note": note, "products": results[:limit]}
+
+def get_products(product_ids):
+    by_id = {p["id"]: p for p in _all_products()}
+    return [by_id[i] for i in product_ids if i in by_id]
+
