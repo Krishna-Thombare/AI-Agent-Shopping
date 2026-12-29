@@ -88,3 +88,31 @@ def get_products(product_ids):
     by_id = {p["id"]: p for p in _all_products()}
     return [by_id[i] for i in product_ids if i in by_id]
 
+def get_reviews(product_id, limit=3):
+    with closing(_connect()) as conn:
+        rows = conn.execute(
+            "SELECT rating, review_text FROM reviews WHERE product_id = ? ORDER BY rating LIMIT 50",
+            (product_id,),
+        ).fetchall()
+    # always include the lowest rating so the summary is not one-sided
+    picked = rows if len(rows) <= limit else [rows[0], *rows[-(limit - 1):]]
+    return [{"rating": r["rating"], "text": r["review_text"]} for r in picked]
+
+def place_order(lines):
+    """lines: [(product_id, quantity)]. Saves all lines or none. Returns the order row IDs."""
+    with closing(_connect()) as conn:
+        columns = [c[1] for c in conn.execute("PRAGMA table_info(orders)")]
+        if "quantity" not in columns:
+            conn.execute("ALTER TABLE orders ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1")
+        with conn:   # one transaction
+            ids = []
+            for product_id, quantity in lines:
+                row = conn.execute("SELECT name, price FROM products WHERE id = ?", (product_id,)).fetchone()
+                if row is None:
+                    raise ValueError(f"Unknown product ID {product_id}")
+                cur = conn.execute(
+                    "INSERT INTO orders (product_id, product_name, price, quantity) VALUES (?, ?, ?, ?)",
+                    (product_id, row["name"], row["price"], quantity),
+                )
+                ids.append(cur.lastrowid)
+    return ids
