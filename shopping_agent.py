@@ -137,5 +137,55 @@ def confirm_order(session: Session) -> str:
 # Configure the Groq LLM with low reasoning effort, limited response length,
 # a 30-second timeout, and no automatic retries.
 def _make_llm():
+    # max_retries=0: show "please wait" at once instead of a spinner that hangs on rate limits
     return ChatGroq(model=CHAT_MODEL, temperature=0, reasoning_effort="low",
                     max_tokens=1200, max_retries=0, timeout=30)
+
+def respond(history: list[dict], session: Session, llm=None) -> str:
+    """history: [{'role', 'content'}] ending with the customer's new message."""
+    text = history[-1]["content"]
+    session.steps = []
+
+    if session.awaiting_confirmation and CONFIRM.match(text):
+        return confirm_order(session)
+
+    agent = create_agent(
+        model=llm or _make_llm(),
+        tools=build_tools(session),
+        system_prompt=SYSTEM_PROMPT.format(categories=", ".join(db.categories())),
+        middleware=[ModelCallLimitMiddleware(run_limit=MAX_MODEL_CALLS, exit_behavior="end")],
+    )
+
+    messages = [{"role": m["role"], "content": m["content"][:800]} for m in history[-HISTORY_MESSAGES:-1]]
+    notes = []
+    if session.last_seen:
+        recent = list(session.last_seen.items())[-12:]
+        notes.append("Recently shown (ID=name): " + "; ".join(f"{i}={n}" for i, n in recent))
+    if session.cart:
+        notes.append("Cart (ID x qty): " + ", ".join(f"{i} x {q}" for i, q in session.cart.items()))
+    context = f"[Store notes: {' | '.join(notes)}]\n" if notes else ""
+    messages.append({"role": "user", "content": context + text})
+
+    # A "yes" only counts right after a cart was proposed
+    session.awaiting_confirmation = False
+    result = agent.invoke({"messages": messages})
+    reply = result["messages"][-1].content
+    if reply.startswith("Model call limits exceeded"):
+        reply = "That took too many steps. Could you ask for one thing at a time?"
+
+    if session.awaiting_confirmation:
+        reply += f"\n\n{session.cart_summary()}\n\nType **confirm** or press the button to place this order."
+    return reply
+
+def describe_image(data: bytes, mime: str) -> str:
+    """One vision call. Returns a few search words, or '' if it is not a grocery product."""
+    llm = ChatGroq(model=VISION_MODEL, temperature=0, reasoning_effort="none",
+                   max_tokens=100, max_retries=0, timeout=30)
+    url = f"data:{mime};base64,{base64.b64encode(data).decode()}"
+    message = HumanMessage(content=[
+        {"type": "image_url", "image_url": {"url": url}},
+        {"type": "text", "text": "Name the grocery product in this photo in 1 to 4 words, adding 'organic' "
+                                 "only if the label says so. If it is not a grocery product, reply NONE."},
+    ])
+    words = llm.invoke([message]).content.strip()
+    return "" if words.upper().startswith("NONE") else words[:60]
