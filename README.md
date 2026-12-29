@@ -1,1 +1,1 @@
-# AI-Agent-Shopping
+# AI Agent for Shopping
