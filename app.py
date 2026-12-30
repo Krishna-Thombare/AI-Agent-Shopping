@@ -29,3 +29,20 @@ def friendly_error(error):
 for message in state.messages:
     show(message)
 
+prompt = st.chat_input("e.g. Organic breakfast for a week under $40")
+
+with st.sidebar:
+    st.header("Shop by image")
+    uploaded = st.file_uploader("Product photo", type=["jpg", "jpeg", "png", "webp"])
+    if uploaded:
+        st.image(uploaded)
+        if st.button("Find similar products"):
+            try:
+                with st.spinner("Looking at the photo…"):
+                    words = describe_image(uploaded.getvalue(), uploaded.type)
+                if words:
+                    prompt = f"Find products like this: {words}"
+                else:
+                    st.warning("That doesn't look like a grocery product.")
+            except groq.APIError as error:
+                st.error(friendly_error(error))
