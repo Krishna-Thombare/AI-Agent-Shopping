@@ -46,3 +46,28 @@ with st.sidebar:
                     st.warning("That doesn't look like a grocery product.")
             except groq.APIError as error:
                 st.error(friendly_error(error))
+
+if prompt:
+    state.messages.append({"role": "user", "content": prompt[:500]})
+    show(state.messages[-1])
+    try:
+        with st.spinner("Shopping…"):
+            reply = respond(state.messages, shop)
+    except groq.APIError as error:
+        shop.awaiting_confirmation = False
+        reply = friendly_error(error)
+    state.messages.append({"role": "assistant", "content": reply, "steps": list(shop.steps)})
+    st.rerun()
+
+with st.sidebar:
+    st.header("Cart")
+    if shop.cart:
+        st.markdown(shop.cart_summary().replace("$", r"\$"))
+        if st.button("Confirm order", type="primary"):
+            state.messages.append({"role": "assistant", "content": confirm_order(shop)})
+            st.rerun()
+        if st.button("Clear cart"):
+            shop.cart, shop.awaiting_confirmation = {}, False
+            st.rerun()
+    else:
+        st.caption("Empty")
